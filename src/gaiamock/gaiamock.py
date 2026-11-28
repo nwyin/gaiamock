@@ -137,7 +137,8 @@ def get_astrometric_residuals_12par_campbell(t_ast_yr, psi, plx_factor, ast_obs,
 
 def fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, 
     L = np.array([10, 0, 0]), U = np.array([1e4, 2*np.pi, 0.99]), reject_outlier=False,
-    optimizer="periodogram_multistart_v2", clip_sigma=6.0, max_clipped=2, return_mask=False):
+    optimizer="periodogram_multistart_v2", clip_sigma=6.0, max_clipped=2, return_mask=False,
+    backend="cpu"):
     '''
     Fit the nonlinear orbital parameters (P, phi_p, e) for epoch astrometry.
 
@@ -205,6 +206,11 @@ def fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, 
     U_double = U.astype(np.double)
     
     optimizer = "periodogram_multistart_v2" if optimizer is None else optimizer.lower()
+    if backend not in ("cpu", "gpu", "auto"):
+        raise ValueError(f"Unknown backend={backend!r}; expected 'cpu', 'gpu', or 'auto'.")
+    if backend == "auto":
+        from .gpu import has_gpu_accelerator
+        backend = "gpu" if has_gpu_accelerator() else "cpu"
 
     clip = isinstance(reject_outlier, str)
     if clip and reject_outlier.lower() != "clip":
@@ -217,7 +223,11 @@ def fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, 
         c_funcs.run_astfit_periodogram_multistart_v2_clip(ctypes.c_void_p(t_ast_yr_double.ctypes.data), ctypes.c_void_p(psi_double.ctypes.data), ctypes.c_void_p(plx_factor_double.ctypes.data), ctypes.c_void_p(ast_obs_double.ctypes.data), ctypes.c_void_p(ast_err_double.ctypes.data), ctypes.c_void_p(L_double.ctypes.data), ctypes.c_void_p(U_double.ctypes.data),  ctypes.c_void_p(results_array.ctypes.data), ctypes.c_int(len(t_ast_yr)), ctypes.c_void_p(keep.ctypes.data), ctypes.c_double(clip_sigma), ctypes.c_int(int(max_clipped)))
         return (results_array[:3], keep > 0.5) if return_mask else results_array[:3]
     if return_mask:
-        return fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, L=L, U=U, reject_outlier=reject_outlier, optimizer=optimizer), np.ones(len(t_ast_yr), dtype=bool)
+        return fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, L=L, U=U, reject_outlier=reject_outlier, optimizer=optimizer, backend=backend), np.ones(len(t_ast_yr), dtype=bool)
+
+    if backend == "gpu" and not reject_outlier and optimizer in ("periodogram_multistart_v2", "v2", "default") and (U_double[1] - L_double[1] >= 2 * np.pi - 1e-10):
+        from .gpu_opt import fit_orbital_solution_nonlinear_gpu
+        return fit_orbital_solution_nonlinear_gpu(t_ast_yr_double, psi_double, plx_factor_double, ast_obs_double, ast_err_double, L=L_double, U=U_double)
 
     if optimizer in ("annealing", "simulated_annealing"):
         results_array = np.empty(3, dtype = np.double)
