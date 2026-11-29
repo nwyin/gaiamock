@@ -8,27 +8,21 @@ automatically to the exact C Gram-Schmidt solver so results match GSL to machine
 import numpy as np
 
 _JAX_STATE = None
-_STAR_BATCH_BUCKETS = (1, 2, 4, 8, 16, 32)
-
-
-def _import_jax():
-    try:
-        import jax
-        jax.config.update('jax_enable_x64', True)
-        import jax.numpy as jnp
-        return jax, jnp
-    except ImportError as exc:
-        raise ImportError(
-            'backend="gpu" requires JAX. Install with `pip install jax` (or `jax[cuda12]` for NVIDIA GPUs).'
-        ) from exc
 
 
 def _load_jax():
     global _JAX_STATE
     if _JAX_STATE is not None:
         return _JAX_STATE
+    try:
+        import jax
+        jax.config.update('jax_enable_x64', True)
+        import jax.numpy as jnp
+    except ImportError as exc:
+        raise ImportError(
+            'backend="gpu" requires JAX. Install with `pip install jax` (or `jax[cuda12]` for NVIDIA GPUs).'
+        ) from exc
 
-    jax, jnp = _import_jax()
     pi = np.pi
     two_pi = 2.0 * np.pi
     en = jnp.arange(13, dtype=jnp.float64) * (pi / 12.0)
@@ -45,7 +39,7 @@ def _load_jax():
         p = 1.0 / 6.0 - x2 * p
         return x * (1.0 - x2 * p)
 
-    def kepler_spline_table(e):
+    def kepler_orvara(a_arr, P, phi_p, e):
         bounds = en - e * sin_en
         d1 = 1.0 / (1.0 - e * cos_en)
         d2 = -0.5 * e * sin_en * d1 * d1 * d1
@@ -54,16 +48,11 @@ def _load_jax():
         b0 = idx * (-a2 - idx * (a1 - idx * (pi / 12.0)))
         b1 = idx * (-2.0 * a2 - idx * (a1 - d1[1:]))
         b2 = idx * (d2[1:] - a2)
+        c0 = en[:-1]
         c3 = b2 - 4.0 * b1 + 10.0 * b0
         c4 = (-2.0 * b2 + 7.0 * b1 - 15.0 * b0) * idx
         c5 = (b2 - 3.0 * b1 + 6.0 * b0) * idx * idx
-        ome = jnp.maximum(1.0 - e, 1e-15)
-        sq_ome = jnp.sqrt(ome)
-        sq_e2 = jnp.sqrt(jnp.maximum(1.0 - e * e, 0.0))
-        return bounds, a1, a2, c3, c4, c5, ome, sq_ome, sq_e2
 
-    def kepler_eval_with_table(a_arr, P, phi_p, e, table):
-        bounds, a1, a2, c3, c4, c5, ome, sq_ome, _ = table
         mi = a_arr / P - phi_p
         m = mi - two_pi * jnp.floor(mi / two_pi)
         lower = m > pi
@@ -71,8 +60,10 @@ def _load_jax():
 
         k = jnp.clip(jnp.sum(m[:, None] > bounds[None, 1:12], axis=1), 0, 11)
         x = m - bounds[k]
-        e_poly = en[k] + x * (a1[k] + x * (a2[k] + x * (c3[k] + x * (c4[k] + x * c5[k]))))
+        e_poly = c0[k] + x * (a1[k] + x * (a2[k] + x * (c3[k] + x * (c4[k] + x * c5[k]))))
 
+        ome = jnp.maximum(1.0 - e, 1e-15)
+        sq_ome = jnp.sqrt(ome)
         chi = m / (sq_ome * ome)
         lam = jnp.sqrt(8.0 + 9.0 * chi * chi)
         s_cb = jnp.cbrt(lam + 3.0 * chi)
@@ -85,6 +76,7 @@ def _load_jax():
         e_corner = sigma * (1.0 + sig2 * ome * series) * sq_ome
 
         ea = jnp.where(2.0 * m + (1.0 - e) <= 0.2, e_corner, e_poly)
+
         near0 = ea <= (pi / 4.0)
         nearpi = ea >= (3.0 * pi / 4.0)
         arg = jnp.where(near0, ea, jnp.where(nearpi, pi - ea, 0.5 * pi - ea))
@@ -108,10 +100,9 @@ def _load_jax():
         return jnp.where(is_zero, jnp.cos(mi), c_e), jnp.where(is_zero, jnp.sin(mi), s_e)
 
     def lnL_one(a_arr, W, s2, sc, c2, rr0, P, phi_p, e):
-        table = kepler_spline_table(e)
-        c_e, s_e = kepler_eval_with_table(a_arr, P, phi_p, e, table)
+        c_e, s_e = kepler_orvara(a_arr, P, phi_p, e)
         x = c_e - e
-        y = table[8] * s_e
+        y = jnp.sqrt(jnp.maximum(1.0 - e * e, 0.0)) * s_e
 
         ax = x @ W
         ay = y @ W
@@ -156,45 +147,15 @@ def _load_jax():
         ok = ok0 & ok1 & ok2 & ok3 & (chi2 >= 1e-6 * rr0)
         return jnp.where(ok, -0.5 * chi2, jnp.nan)
 
-    def chi2_qr_jax(Q, r0, sw, cw, x, y):
-        '''Exact 4-column modified Gram-Schmidt fallback matching C ws_chi2_all().'''
-        cols = (x * sw, y * sw, x * cw, y * cw)
-        res = r0
-        basis = []
-        for col in cols:
-            nrm0 = jnp.sqrt(jnp.dot(col, col))
-            v = col
-            for _ in range(2):
-                v = v - Q.T @ (Q @ v)
-            for _ in range(2):
-                for u in basis:
-                    v = v - jnp.dot(u, v) * u
-            nn = jnp.sqrt(jnp.dot(v, v))
-            ok = (nrm0 > 0.0) & (nn > 1e-10 * nrm0)
-            u = jnp.where(ok, v / jnp.where(ok, nn, 1.0), 0.0)
-            res = res - jnp.dot(u, res) * u
-            basis.append(u)
-        return jnp.dot(res, res), res
-
     batch_fn = jax.jit(jax.vmap(lnL_one, in_axes=(None, None, None, None, None, None, 0, 0, 0)))
-    build_tables_fn = jax.jit(jax.vmap(kepler_spline_table))
-
-    _JAX_STATE = {
-        'jax': jax,
-        'jnp': jnp,
-        'kepler_spline_table': kepler_spline_table,
-        'kepler_eval_with_table': kepler_eval_with_table,
-        'chi2_qr_jax': chi2_qr_jax,
-        'batch_fn': batch_fn,
-        'build_tables_fn': build_tables_fn,
-    }
+    _JAX_STATE = (jax, jnp, batch_fn)
     return _JAX_STATE
 
 
 def has_gpu_accelerator():
     try:
-        st = _load_jax()
-        return any(d.platform in ('gpu', 'tpu') for d in st['jax'].devices())
+        jax, _, _ = _load_jax()
+        return any(d.platform in ('gpu', 'tpu') for d in jax.devices())
     except Exception:
         return False
 
@@ -206,69 +167,44 @@ def _bucket_n_obs(n):
     return ((n + step - 1) // step) * step
 
 
-def _bucket_size(n, choices):
-    for c in choices:
-        if n <= c:
-            return c
-    return choices[-1]
-
-
-def _build_full_workspace(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
+def _build_workspace(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
     t = np.asarray(t_ast_yr, dtype=np.float64)
     psi = np.asarray(psi, dtype=np.float64)
     pf = np.asarray(plx_factor, dtype=np.float64)
     y = np.asarray(ast_obs, dtype=np.float64)
     err = np.asarray(ast_err, dtype=np.float64)
     n = len(t)
-    assert n >= 1, 'Need at least 1 astrometric epoch.'
-    assert len(psi) == n and len(pf) == n and len(y) == n and len(err) == n, 'Epoch array lengths must match.'
-    assert np.all(np.isfinite(err)) and np.all(err > 0.0), 'ast_err must be strictly positive and finite.'
-
     n_pad = _bucket_n_obs(n)
     iw = 1.0 / err
     a = np.zeros(n_pad, dtype=np.float64)
     a[:n] = 2.0 * np.pi * t * 365.25
-    sw_n, cw_n, r0_n = np.sin(psi) * iw, np.cos(psi) * iw, y * iw
-
-    Q = np.zeros((5, n_pad), dtype=np.float64)
+    sw, cw, r0 = np.sin(psi) * iw, np.cos(psi) * iw, y * iw
+    Q = np.zeros((5, n), dtype=np.float64)
     nq = 0
-    for col in (sw_n, t * sw_n, cw_n, t * cw_n, pf * iw):
+    for col in (sw, t * sw, cw, t * cw, pf * iw):
         v = col.copy()
         nrm0 = np.linalg.norm(v)
         for _ in range(2):
             for k in range(nq):
-                v -= np.dot(Q[k, :n], v) * Q[k, :n]
+                v -= np.dot(Q[k], v) * Q[k]
         nrm = np.linalg.norm(v)
         if nrm0 > 0.0 and (nrm / nrm0) > 1e-10:
-            Q[nq, :n] = v / nrm
+            Q[nq] = v / nrm
             nq += 1
     for _ in range(2):
         for k in range(nq):
-            r0_n -= np.dot(Q[k, :n], r0_n) * Q[k, :n]
-
-    sw = np.zeros(n_pad, dtype=np.float64)
-    cw = np.zeros(n_pad, dtype=np.float64)
-    r0 = np.zeros(n_pad, dtype=np.float64)
-    sw[:n], cw[:n], r0[:n] = sw_n, cw_n, r0_n
-
+            r0 -= np.dot(Q[k], r0) * Q[k]
     W = np.zeros((n_pad, 12), dtype=np.float64)
     for k in range(nq):
-        W[:n, k] = Q[k, :n] * sw_n
-        W[:n, 5 + k] = Q[k, :n] * cw_n
-    W[:n, 10] = r0_n * sw_n
-    W[:n, 11] = r0_n * cw_n
-
+        W[:n, k] = Q[k] * sw
+        W[:n, 5 + k] = Q[k] * cw
+    W[:n, 10] = r0 * sw
+    W[:n, 11] = r0 * cw
     s2 = np.zeros(n_pad, dtype=np.float64)
     sc = np.zeros(n_pad, dtype=np.float64)
     c2 = np.zeros(n_pad, dtype=np.float64)
-    s2[:n], sc[:n], c2[:n] = sw_n * sw_n, sw_n * cw_n, cw_n * cw_n
-    tspan = float((np.max(t) - np.min(t)) * 365.25)
-    return a, sw, cw, Q, r0, W, s2, sc, c2, float(np.dot(r0_n, r0_n)), tspan
-
-
-def _build_workspace(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
-    a, _, _, _, _, W, s2, sc, c2, rr0, _ = _build_full_workspace(t_ast_yr, psi, plx_factor, ast_obs, ast_err)
-    return a, W, s2, sc, c2, rr0
+    s2[:n], sc[:n], c2[:n] = sw * sw, sw * cw, cw * cw
+    return a, W, s2, sc, c2, float(np.dot(r0, r0))
 
 
 def get_astrometric_likelihoods_gpu(t_ast_yr, psi, plx_factor, ast_obs, ast_err, samples,
@@ -277,8 +213,7 @@ def get_astrometric_likelihoods_gpu(t_ast_yr, psi, plx_factor, ast_obs, ast_err,
     Evaluate rejection-sampling log-likelihoods on a JAX accelerator (GPU/TPU) in FP64.
     Pads partial tail chunks to `chunk_size` so XLA compiles only once per `n_obs`.
     '''
-    st = _load_jax()
-    jnp, batch_fn = st['jnp'], st['batch_fn']
+    _, jnp, batch_fn = _load_jax()
     P, ecc, phi_p = (np.ascontiguousarray(x, dtype=np.float64) for x in samples)
     n = len(P)
     if n == 0:

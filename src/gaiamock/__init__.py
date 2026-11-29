@@ -8,9 +8,5 @@ from importlib.metadata import version
 from .gaiamock import *  # noqa: F401,F403
 from .data import data_path, download_data, get_data_dir  # noqa: F401
 from .dr4 import list_dr4_sources, load_dr4_epoch_astrometry  # noqa: F401
-from .gpu_opt import (  # noqa: F401
-    fit_orbital_solution_batch_gpu,
-    fit_orbital_solution_nonlinear_gpu,
-)
 
 __version__ = version('gaiamock')
