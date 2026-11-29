@@ -2179,6 +2179,164 @@ def get_astrometric_likelihoods(t_ast_yr, psi, plx_factor, ast_obs, ast_err, sam
         ctypes.c_void_p(lnL_array.ctypes.data), ctypes.c_int(n_threads),
     )
     return lnL_array
+
+
+def _resolve_likelihood_backend(backend):
+    if backend == 'auto':
+        from .gpu import has_gpu_accelerator
+        return 'gpu' if has_gpu_accelerator() else 'cpu'
+    if backend not in ('cpu', 'gpu'):
+        raise ValueError(f"Unknown backend={backend!r}; expected 'cpu', 'gpu', or 'auto'.")
+    return backend
+
+
+def _unpack_samples_host(samples):
+    from .gpu import PriorBank
+    if isinstance(samples, PriorBank):
+        return samples.P_host, samples.ecc_host, samples.phi_host
+    P, ecc, phi_p = samples
+    return (
+        np.ascontiguousarray(P, dtype=np.float64),
+        np.ascontiguousarray(ecc, dtype=np.float64),
+        np.ascontiguousarray(phi_p, dtype=np.float64),
+    )
+
+
+def _compute_5par_chi2(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
+    t = np.asarray(t_ast_yr, dtype=np.float64)
+    p = np.asarray(psi, dtype=np.float64)
+    pf = np.asarray(plx_factor, dtype=np.float64)
+    y = np.asarray(ast_obs, dtype=np.float64)
+    iw = 1.0 / np.asarray(ast_err, dtype=np.float64)
+    sw, cw, r0 = np.sin(p) * iw, np.cos(p) * iw, y * iw
+    Q = []
+    for col in (sw, t * sw, cw, t * cw, pf * iw):
+        v = col.copy()
+        nrm0 = np.linalg.norm(v)
+        for _ in range(2):
+            for qk in Q:
+                v -= np.dot(qk, v) * qk
+        nrm = np.linalg.norm(v)
+        if nrm0 > 0.0 and (nrm / nrm0) > 1e-10:
+            Q.append(v / nrm)
+    for _ in range(2):
+        for qk in Q:
+            r0 -= np.dot(qk, r0) * qk
+    return float(np.dot(r0, r0))
+
+
+def get_astrometric_likelihoods_batch(stars, samples, *, backend='auto', star_batch_size=8,
+                                      chunk_size=65536, phi_shifts=None, randomize_phase=False, seed=0):
+    '''
+    Evaluate log-likelihood arrays for a sequence of stars sharing a prior ensemble.
+
+    Parameters:
+        stars: sequence of `(t_ast_yr, psi, plx_factor, ast_obs, ast_err)` tuples.
+        samples: either `(P, ecc, phi_p)` arrays or a GPU-resident `PriorBank`.
+        backend: 'cpu', 'gpu', or 'auto'.
+        star_batch_size: number of same-bucket stars packed per GPU `vmap` call.
+        chunk_size: max sample chunk width per GPU kernel call.
+        phi_shifts: optional per-star phase offset array added to `phi_p` (mod 2*pi).
+        randomize_phase: if True and `phi_shifts` is None, draw independent per-star phase shifts.
+        seed: RNG seed used when `randomize_phase=True`.
+    '''
+    resolved = _resolve_likelihood_backend(backend)
+    if resolved == 'gpu':
+        from .gpu import get_astrometric_likelihoods_batch_gpu
+        return get_astrometric_likelihoods_batch_gpu(
+            stars, samples, phi_shifts=phi_shifts, randomize_phase=randomize_phase, seed=seed,
+            star_batch_size=star_batch_size, chunk_size=chunk_size,
+            fallback_fn=get_astrometric_likelihoods_worker,
+        )
+
+    from .gpu import _resolve_phi_shifts
+    n_stars = len(stars)
+    if n_stars == 0:
+        return []
+    shifts = _resolve_phi_shifts(n_stars, phi_shifts, randomize_phase, seed)
+    P, ecc, phi_p = _unpack_samples_host(samples)
+    out = []
+    for i, star in enumerate(stars):
+        phi_i = phi_p if shifts[i] == 0.0 else (phi_p + shifts[i]) % (2.0 * np.pi)
+        out.append(get_astrometric_likelihoods(*star, (P, ecc, phi_i), backend='cpu'))
+    return out
+
+
+def screen_astrometric_likelihoods_batch(stars, samples, *, backend='auto', star_batch_size=8,
+                                         chunk_size=65536, phi_shifts=None, randomize_phase=False,
+                                         seed=0, top_k=0):
+    '''
+    Screen many stars against a shared prior ensemble and return compact summary statistics
+    (`max_lnL`, `best_P`, `best_ecc`, `best_phi_p`, `chi2_5par`, `delta_chi2`, `log_evidence`,
+    `ess`, `n_fallback`, plus `top_k_*` arrays when `top_k > 0`).
+    '''
+    resolved = _resolve_likelihood_backend(backend)
+    if resolved == 'gpu':
+        from .gpu import screen_astrometric_likelihoods_batch_gpu
+        return screen_astrometric_likelihoods_batch_gpu(
+            stars, samples, phi_shifts=phi_shifts, randomize_phase=randomize_phase, seed=seed,
+            star_batch_size=star_batch_size, chunk_size=chunk_size, top_k=top_k,
+            fallback_fn=get_astrometric_likelihoods_worker,
+        )
+
+    from .gpu import _resolve_phi_shifts
+    n_stars = len(stars)
+    P, ecc, phi_p = _unpack_samples_host(samples)
+    n_samps = len(P)
+    top_k = int(top_k)
+    assert 0 <= top_k <= 1024, 'top_k must be in [0, 1024].'
+    k_eff = min(top_k, n_samps) if (top_k > 0 and n_samps > 0) else 0
+
+    out = {
+        'max_lnL': np.full(n_stars, -np.inf, dtype=np.float64),
+        'best_P': np.full(n_stars, np.nan, dtype=np.float64),
+        'best_ecc': np.full(n_stars, np.nan, dtype=np.float64),
+        'best_phi_p': np.full(n_stars, np.nan, dtype=np.float64),
+        'chi2_5par': np.empty(n_stars, dtype=np.float64),
+        'delta_chi2': np.full(n_stars, -np.inf, dtype=np.float64),
+        'log_evidence': np.full(n_stars, -np.inf, dtype=np.float64),
+        'ess': np.zeros(n_stars, dtype=np.float64),
+        'n_fallback': np.zeros(n_stars, dtype=np.int64),
+    }
+    if top_k > 0:
+        out['top_k_lnL'] = np.full((n_stars, k_eff), -np.inf, dtype=np.float64)
+        out['top_k_P'] = np.full((n_stars, k_eff), np.nan, dtype=np.float64)
+        out['top_k_ecc'] = np.full((n_stars, k_eff), np.nan, dtype=np.float64)
+        out['top_k_phi_p'] = np.full((n_stars, k_eff), np.nan, dtype=np.float64)
+    if n_stars == 0:
+        return out
+
+    shifts = _resolve_phi_shifts(n_stars, phi_shifts, randomize_phase, seed)
+    for i, star in enumerate(stars):
+        rr0 = _compute_5par_chi2(*star)
+        out['chi2_5par'][i] = rr0
+        if n_samps == 0:
+            continue
+        phi_i = phi_p if shifts[i] == 0.0 else (phi_p + shifts[i]) % (2.0 * np.pi)
+        lnL = get_astrometric_likelihoods(*star, (P, ecc, phi_i), backend='cpu')
+        fin = np.isfinite(lnL)
+        if np.any(fin):
+            safe = np.where(fin, lnL, -np.inf)
+            bi = int(np.argmax(safe))
+            m_val = float(safe[bi])
+            w = np.where(fin, np.exp(safe - m_val), 0.0)
+            s1 = float(np.sum(w))
+            s2 = float(np.sum(w * w))
+            out['max_lnL'][i] = m_val
+            out['best_P'][i] = P[bi]
+            out['best_ecc'][i] = ecc[bi]
+            out['best_phi_p'][i] = phi_i[bi]
+            out['delta_chi2'][i] = 2.0 * m_val + rr0
+            out['log_evidence'][i] = m_val + np.log(s1) - np.log(n_samps)
+            out['ess'][i] = (s1 * s1) / s2 if s2 > 0.0 else 0.0
+            if k_eff > 0:
+                order = np.argsort(safe)[::-1][:k_eff]
+                ok_ord = np.isfinite(safe[order])
+                out['top_k_lnL'][i, ok_ord] = safe[order[ok_ord]]
+                out['top_k_P'][i, ok_ord] = P[order[ok_ord]]
+                out['top_k_ecc'][i, ok_ord] = ecc[order[ok_ord]]
+                out['top_k_phi_p'][i, ok_ord] = phi_i[order[ok_ord]]
+    return out
  
 def get_good_p0_ball(p0, theta_bounds, nwalkers, scatter = 0.001, max_attempts = 100000):
     '''
